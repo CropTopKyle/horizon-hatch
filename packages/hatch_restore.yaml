@@ -1,0 +1,639 @@
+# Hatch Restore 3 | Home Assistant package | community example
+# Save as packages/hatch_restore.yaml. Install once. Do not paste into the automation editor.
+# Requires the community Hatch integration https://github.com/dahlb/ha_hatch
+# Uses the Home Assistant local time zone, sun.sun and an optional weather entity.
+# Replace each ID below throughout this file, including references in quoted templates.
+#   binary_sensor.example_hatch_wifi
+#   light.example_hatch_clock
+#   light.example_hatch_light
+#   media_player.example_hatch_media_player
+#   notify.example_phone
+#   number.example_hatch_clock_daytime_brightness
+#   number.example_hatch_clock_nighttime_brightness
+#   select.example_hatch_clock_mode
+#   weather.example_home
+# Phone alerts are commented out at the end. In-app alerts stay enabled.
+# For no weather provider, set weather_enabled to false.
+# Check the sound names, clock controls and volume before enabling. Startup can start playback.
+# If changing the audio schedule, edit BOTH the watchdog template and the controller.
+# Setup help https://www.home-assistant.io/docs/configuration/packages/
+# Under the existing homeassistant: key in configuration.yaml, use:
+#   packages: !include_dir_named packages
+# Validate the configuration, restart, and check sensor.hatch_watchdog_status.
+# This package is intended for one device. Keep an independent wake-up alarm.
+ 
+timer:
+  hatch_feeding:
+    name: Hatch feeding
+    duration: "00:25:00"
+    restore: true
+  hatch_hold:
+    name: Hatch manual hold
+    duration: "00:30:00"
+    restore: true
+  hatch_watchdog_cooldown:
+    duration: "01:00:00"
+    restore: true
+
+script:
+  hatch_night_feed:
+    alias: Hatch Night Feed
+    icon: mdi:baby-bottle-outline
+    sequence:
+      - action: timer.start
+        target: {entity_id: timer.hatch_feeding}
+      - action: timer.cancel
+        target: {entity_id: timer.hatch_hold}
+      - event: hatch_bedroom_refresh
+        event_data: {source: feed}
+  hatch_manual_hold:
+    alias: Hatch Hold 30 Minutes
+    icon: mdi:hand-back-right
+    sequence:
+      - action: timer.start
+        target: {entity_id: timer.hatch_hold}
+      - action: timer.cancel
+        target: {entity_id: timer.hatch_feeding}
+      - event: hatch_bedroom_refresh
+        event_data: {source: hold}
+  hatch_resume:
+    mode: restart
+    alias: Hatch Resume Schedule
+    icon: mdi:play-circle
+    sequence:
+      - action: timer.cancel
+        target:
+          entity_id: [timer.hatch_feeding, timer.hatch_hold]
+      - event: hatch_bedroom_refresh
+        event_data: {source: resume}
+
+template:
+  - sensor:
+      - name: Hatch watchdog status
+        unique_id: hatch_watchdog_status_v1
+        state: >-
+          {% set a = 'automation.hatch_bedroom_controller' %}
+          {% set p = 'media_player.example_hatch_media_player' %}
+          {% set m = now().hour*60 + now().minute %}
+          {% set feeding = is_state('timer.hatch_feeding','active') %}
+          {% set rise = as_timestamp(state_attr('sun.sun','next_rising'),0) %}
+          {% set today = rise | timestamp_custom('%Y-%m-%d',true) == now().strftime('%Y-%m-%d') %}
+          {% set t = (rise|timestamp_custom('%H',true)|int)*60 + (rise|timestamp_custom('%M',true)|int) %}
+          {% set cutoff = [420,t]|min if today and t > 275 else 420 %}
+          {% set night = m >= 1200 or (m < cutoff and (m < 275 or not is_state('sun.sun','above_horizon'))) %}
+          {% set mode = 'Pouring Rain' if feeding or 1200 <= m < 1230 else 'Distant Thunder' %}
+          {% set vol = 60 if feeding else (40+25*(m-1200)/30 if 1200 <= m < 1230 else
+             (40+25*(cutoff-m)/(cutoff-275) if 275 <= m < cutoff else 65)) %}
+          {% if not is_state('timer.hatch_hold','idle') or not has_value('timer.hatch_feeding') %}
+            Protected
+          {% elif not is_state(a,'on') %}
+            Controller disabled or missing
+          {% elif not has_value(p) %}
+            Player unavailable
+          {% elif not is_state('binary_sensor.example_hatch_wifi','on') %}
+            Hatch Wi-Fi offline
+          {% elif as_timestamp(now()) - as_timestamp(state_attr(a,'last_triggered'),0) > 240 %}
+            Controller overdue
+          {% elif (night or feeding) and
+             (state_attr(p,'sound_mode') != mode or state_attr(p,'current_sound_id')|int(-1) == 19998
+              or (not is_state(p,'playing') and state_attr(p,'current') != 'remote')
+              or (100*state_attr(p,'volume_level')|float(-1)-vol)|abs > 4) %}
+            Audio mismatch
+          {% else %}
+            OK
+          {% endif %}
+
+automation:
+  # Watch direct Home Assistant UI commands. The hardware dial and Hatch app
+  # do not reliably carry a Home Assistant user ID. Use Hold first for those.
+  - id: hatch_bedroom_direct_override
+    alias: Hatch - Protect direct controls
+    mode: restart
+    triggers:
+      - trigger: event
+        event_type: call_service
+        event_data: {domain: light}
+      - trigger: event
+        event_type: call_service
+        event_data: {domain: media_player}
+    conditions:
+      - condition: template
+        value_template: >-
+          {% set c = trigger.event.context %}
+          {% set ids = trigger.event.data.service_data.get('entity_id', []) or [] %}
+          {% set ids = [ids] if ids is string else ids %}
+          {{ c.user_id is not none and c.parent_id is none and
+             ('light.example_hatch_light' in ids or
+              'media_player.example_hatch_media_player' in ids) }}
+    actions:
+      - action: script.hatch_manual_hold
+
+  - id: hatch_bedroom_controller_v1
+    alias: Hatch - Bedroom controller
+    mode: restart
+    triggers:
+      - trigger: time_pattern
+        minutes: "/1"
+        seconds: "0"
+        id: tick
+      - trigger: sun
+        event: sunrise
+        id: sunrise
+      - trigger: homeassistant
+        event: start
+        id: boot
+      - trigger: event
+        event_type: hatch_bedroom_refresh
+        id: refresh
+      - trigger: event
+        event_type: hatch_bedroom_light_check
+        id: light_check
+      - trigger: event
+        event_type: timer.finished
+        event_data: {entity_id: timer.hatch_feeding}
+        id: timer
+      - trigger: event
+        event_type: timer.finished
+        event_data: {entity_id: timer.hatch_hold}
+        id: timer
+      - trigger: state
+        entity_id: media_player.example_hatch_media_player
+        from: [unavailable, unknown]
+        for: "00:00:12"
+        id: reconnect
+      - trigger: state
+        entity_id: binary_sensor.example_hatch_wifi
+        to: "on"
+        for: "00:00:15"
+        id: reconnect
+
+    # Only a user command or timer expiry may interrupt an active run.
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ trigger.id in ['refresh','timer'] or
+             this.attributes.get('current',0) | int(0) == 0 }}
+    actions:
+      - variables:
+          reason: "{{ trigger.id | default('manual') if trigger is defined else 'manual' }}"
+          lamp: light.example_hatch_light
+          player: media_player.example_hatch_media_player
+          weather_id: weather.example_home
+          seasonal: true
+          special_days: true
+          weather_enabled: true
+          # MM-DD -> two RGB colors. Daytime only. Edit these example holidays as needed.
+          occasions:
+            "07-04": [[255,65,45],[50,95,255]]
+            "10-31": [[255,90,8],[130,45,220]]
+            "12-24": [[255,187,70],[32,165,90]]
+            "12-25": [[235,42,32],[25,175,75]]
+          # Ramp from 40 to 65 over the first half hour.
+          rain_start: 40
+          overnight: 65
+
+      - condition: template
+        value_template: >-
+          {{ reason != 'light_check' or is_state('timer.hatch_hold','idle') }}
+      - if: "{{ reason == 'boot' }}"
+        then:
+          - delay: "00:00:25"
+
+      # Set persistent clock options on startup, reconnect and every 15 min.
+      - if: "{{ reason in ['boot','manual','reconnect'] or (reason == 'tick' and now().minute % 15 == 0) }}"
+        then:
+          - if: "{{ 'Always On' in (state_attr('select.example_hatch_clock_mode','options') or []) and not is_state('select.example_hatch_clock_mode','Always On') }}"
+            then:
+              - action: select.select_option
+                continue_on_error: true
+                target: {entity_id: select.example_hatch_clock_mode}
+                data: {option: "Always On"}
+              - delay: "00:00:02"
+          - repeat:
+              for_each:
+                - number.example_hatch_clock_daytime_brightness
+                - number.example_hatch_clock_nighttime_brightness
+              sequence:
+                - if: "{{ has_value(repeat.item) and states(repeat.item) | int(0) != 100 }}"
+                  then:
+                    - action: number.set_value
+                      continue_on_error: true
+                      target: {entity_id: "{{ repeat.item }}"}
+                      data: {value: 100}
+                    - delay: "00:00:02"
+          - if: "{{ is_state('light.example_hatch_clock','off') }}"
+            then:
+              - action: light.turn_on
+                continue_on_error: true
+                target: {entity_id: light.example_hatch_clock}
+                data: {brightness_pct: 100}
+
+      - variables:
+          m: "{{ now().hour * 60 + now().minute }}"
+          recovery: "{{ reason in ['boot','reconnect','timer','manual','refresh'] }}"
+          sun_angle: "{{ state_attr('sun.sun','elevation') | float(0) }}"
+          morning: "{{ state_attr('sun.sun','rising') | bool(now().hour < 12) }}"
+          day: "{{ now().strftime('%m-%d') }}"
+          month: "{{ now().month }}"
+      # Feeding always gets the full 25 minutes. Only a manual hold
+      # yields to the scheduled sunrise and bedtime.
+      - if: "{{ m in [280,1260] and reason == 'tick' and is_state('timer.hatch_hold','active') }}"
+        then:
+          - action: timer.cancel
+            target: {entity_id: timer.hatch_hold}
+      - condition: state
+        entity_id: timer.hatch_hold
+        state: idle
+      - variables:
+          feeding: "{{ is_state('timer.hatch_feeding','active') }}"
+          remaining: "{{ (as_timestamp(state_attr('timer.hatch_feeding','finishes_at'),0) - as_timestamp(now())) / 60 }}"
+          # Local minutes after midnight. A missing sunrise falls back to 7 AM.
+          cutoff: >-
+            {% set rise = as_timestamp(state_attr('sun.sun','next_rising'),0) %}
+            {% set local = rise | timestamp_custom('%Y-%m-%d',true) %}
+            {% if 275 <= m < 420 and (reason == 'sunrise' or is_state('sun.sun','above_horizon')) %}
+              {{ m }}
+            {% elif local == now().strftime('%Y-%m-%d') %}
+              {% set t = (rise | timestamp_custom('%H',true) | int)*60 + (rise | timestamp_custom('%M',true) | int) %}
+              {{ [420,t]|min if t > 275 else 420 }}
+            {% else %}420{% endif %}
+      - variables:
+          dawn_stop: >-
+            {{ not feeding and cutoff <= m <= 421 and
+               (state_attr(player,'sound_mode') == 'Distant Thunder' or
+                (m == 420 and not is_state('sun.sun','above_horizon')) or
+                (reason == 'sunrise' and m <= 420)) }}
+          sound: >-
+            {{ 'Pouring Rain' if feeding or 1200 <= m < 1230 else
+               ('Distant Thunder' if m >= 1230 or m < cutoff else 'Off') }}
+          volume: >-
+            {% if feeding %}60
+            {% elif 1200 <= m < 1230 %}
+              {{ (rain_start + (overnight-rain_start)*(m-1200)/30)|round|int }}
+            {% elif m >= 1230 or m < 275 %}{{ overnight }}
+            {% elif m < cutoff %}
+              {{ (40 + (overnight-40)*(cutoff-m)/(cutoff-275))|round|int }}
+            {% else %}0{% endif %}
+      - variables:
+          audio_due: >-
+            {{ reason != 'light_check' and (recovery or (not feeding and
+               (275 <= m < cutoff or dawn_stop or 1200 <= m <= 1231 or m == 1260))) }}
+
+      # Light first so the feeding button responds before any volume ramps.
+      - if: "{{ feeding and recovery and has_value(lamp) }}"
+        then:
+          - action: light.turn_on
+            continue_on_error: true
+            target: {entity_id: light.example_hatch_light}
+            data:
+              rgb_color: [255, 12, 0]
+              brightness_pct: "{{ [[(remaining*3.33)|round|int,1]|max,10]|min }}"
+      - condition: template
+        value_template: "{{ feeding == is_state('timer.hatch_feeding','active') and is_state('timer.hatch_hold','idle') }}"
+      # User requests bypass all scheduled fades. Send volume and mode in
+      # order because the Hatch shares one device state across commands.
+      - if: "{{ reason == 'refresh' and has_value(player) }}"
+        then:
+          - choose:
+              - conditions: "{{ sound == 'Off' }}"
+                sequence:
+                  - if: "{{ is_state(player,'playing') or state_attr(player,'current') == 'remote' }}"
+                    then:
+                      - action: media_player.media_stop
+                        continue_on_error: true
+                        target: {entity_id: media_player.example_hatch_media_player}
+            default:
+              - action: media_player.volume_set
+                continue_on_error: true
+                target: {entity_id: media_player.example_hatch_media_player}
+                data: {volume_level: "{{ volume / 100 }}"}
+              - action: media_player.select_sound_mode
+                continue_on_error: true
+                target: {entity_id: media_player.example_hatch_media_player}
+                data: {sound_mode: "{{ sound }}"}
+      - if: "{{ reason not in ['refresh','light_check'] and audio_due and has_value(player) }}"
+        then:
+          - variables:
+              # Light-only mode can report remote with the silent sound ID.
+              playing: >-
+                {{ state_attr(player,'current_sound_id') | int(-1) != 19998
+                   and (is_state(player,'playing') or
+                        (state_attr(player,'current') == 'remote'
+                         and state_attr(player,'sound_mode') is not none)) }}
+              old: "{{ (state_attr(player,'volume_level') | float(0.30) * 100) | round | int }}"
+              change: "{{ (feeding and reason == 'refresh') or not playing or state_attr(player,'sound_mode') != sound }}"
+          - choose:
+              - conditions: "{{ sound == 'Off' }}"
+                sequence:
+                  - if: "{{ playing and (dawn_stop or m == 1200 or reason in ['timer','refresh']) }}"
+                    then:
+                      - condition: template
+                        value_template: "{{ feeding == is_state('timer.hatch_feeding','active') and is_state('timer.hatch_hold','idle') }}"
+                      - action: media_player.media_stop
+                        continue_on_error: true
+                        target: {entity_id: media_player.example_hatch_media_player}
+                      # Stop can power down both channels. Wait before restoring light.
+                      - delay: "00:00:03"
+              # Ramp volume without fading down between evening tracks.
+              - conditions: "{{ not feeding }}"
+                sequence:
+                  - if: "{{ change }}"
+                    then:
+                      - action: media_player.select_sound_mode
+                        continue_on_error: true
+                        target: {entity_id: media_player.example_hatch_media_player}
+                        data: {sound_mode: "{{ sound }}"}
+                  - if: "{{ change or (old-volume) | abs >= 1 }}"
+                    then:
+                      - action: media_player.volume_set
+                        continue_on_error: true
+                        target: {entity_id: media_player.example_hatch_media_player}
+                        data: {volume_level: "{{ volume / 100 }}"}
+            default:
+              # Fade down, change sound once, then ramp back up in small steps.
+              - if: "{{ change and playing }}"
+                then:
+                  - repeat:
+                      for_each: [0.65, 0.30]
+                      sequence:
+                        - condition: state
+                          entity_id: timer.hatch_hold
+                          state: idle
+                        - condition: template
+                          value_template: "{{ feeding == is_state('timer.hatch_feeding','active') and is_state('timer.hatch_hold','idle') }}"
+                        - action: media_player.volume_set
+                          continue_on_error: true
+                          target: {entity_id: media_player.example_hatch_media_player}
+                          data:
+                            volume_level: "{{ (old * repeat.item / 100) | round(2) }}"
+                        - delay: "00:00:02"
+              - condition: state
+                entity_id: timer.hatch_hold
+                state: idle
+              - if: "{{ change }}"
+                then:
+                  - condition: template
+                    value_template: "{{ feeding == is_state('timer.hatch_feeding','active') and is_state('timer.hatch_hold','idle') }}"
+                  - action: media_player.volume_set
+                    continue_on_error: true
+                    target: {entity_id: media_player.example_hatch_media_player}
+                    data: {volume_level: 0.10}
+                  - delay: "00:00:01"
+                  - condition: template
+                    value_template: "{{ feeding == is_state('timer.hatch_feeding','active') and is_state('timer.hatch_hold','idle') }}"
+                  - action: media_player.select_sound_mode
+                    continue_on_error: true
+                    target: {entity_id: media_player.example_hatch_media_player}
+                    data: {sound_mode: "{{ sound }}"}
+                  - delay: "00:00:02"
+              - variables:
+                  start_vol: "{{ 10 if change else old }}"
+                  steps: "{{ 3 if change or (old-volume) | abs > 10 else 1 }}"
+              - if: "{{ change or (old-volume) | abs >= 1 }}"
+                then:
+                  - repeat:
+                      count: "{{ steps }}"
+                      sequence:
+                        - condition: state
+                          entity_id: timer.hatch_hold
+                          state: idle
+                        - condition: template
+                          value_template: "{{ feeding == is_state('timer.hatch_feeding','active') and is_state('timer.hatch_hold','idle') }}"
+                        - action: media_player.volume_set
+                          continue_on_error: true
+                          target: {entity_id: media_player.example_hatch_media_player}
+                          data:
+                            volume_level: "{{ ((start_vol + (volume-start_vol) * repeat.index / steps) / 100) | round(2) }}"
+                        - delay: "00:00:02"
+
+      # Retry once after the fade if the reported mode is still silent or incorrect.
+      - if: >-
+          {{ feeding and reason not in ['refresh','light_check'] and audio_due and has_value(player)
+             and is_state('timer.hatch_feeding','active') and is_state('timer.hatch_hold','idle')
+             and (state_attr(player,'sound_mode') != sound
+                  or state_attr(player,'current_sound_id') | int(-1) == 19998
+                  or states(player) in ['off','idle','paused']) }}
+        then:
+          - action: media_player.select_sound_mode
+            continue_on_error: true
+            target: {entity_id: media_player.example_hatch_media_player}
+            data: {sound_mode: "{{ sound }}"}
+          - delay: "00:00:02"
+          - condition: template
+            value_template: "{{ is_state('timer.hatch_feeding','active') and is_state('timer.hatch_hold','idle') }}"
+          - action: media_player.volume_set
+            continue_on_error: true
+            target: {entity_id: media_player.example_hatch_media_player}
+            data: {volume_level: "{{ volume / 100 }}"}
+
+      - condition: state
+        entity_id: timer.hatch_hold
+        state: idle
+      - condition: template
+        value_template: "{{ has_value(lamp) and feeding == is_state('timer.hatch_feeding','active') }}"
+      # RGB and percentage in the same vector. Interpolate between points.
+      - variables:
+          palette:
+            sunny: [255,250,240,85]
+            partlycloudy: [226,236,255,76]
+            cloudy: [166,188,225,62]
+            rainy: [92,138,205,52]
+            pouring: [45,75,150,42]
+            lightning: [55,65,125,36]
+            lightning-rainy: [40,55,120,34]
+            fog: [190,200,215,48]
+            snowy: [210,235,255,81]
+            snowy-rainy: [145,175,220,60]
+            hail: [125,150,195,55]
+            windy: [200,225,245,72]
+            windy-variant: [160,185,215,63]
+            clear-night: [255,232,194,65]
+            exceptional: [145,160,190,56]
+          season: >-
+            {{ [190,220,255] if month in [12,1,2] else
+               [255,224,235] if month <= 5 else
+               [205,245,255] if month <= 8 else [255,159,68] }}
+      - variables:
+          sky: "{{ palette.get(states(weather_id),[245,235,220,65]) if weather_enabled else [255,250,240,85] }}"
+          # Daylight based on sun elevation. Time anchors bound both ends.
+          solar: >-
+            {% set points = [[-90,12,25,130,20],[-6,12,25,130,20],
+               [0,105,55,155,30],[6,255,125,40,50],[17,255,220,165,68],
+               [30,255,250,240,85],[91,255,250,240,85]] %}
+            {% set h = [[sun_angle,-89]|max,90]|min %}
+            {% set a = points|selectattr('0','le',h)|list|last %}
+            {% set b = points|selectattr('0','gt',h)|list|first %}
+            {% set f = (h-a[0])/(b[0]-a[0]) %}
+            {% set w = [[(h+3)/33,0]|max,1]|min %}
+            {% set ns = namespace(v=[]) %}
+            {% for i in range(4) %}
+              {% set x = a[i+1]*(1-f)+b[i+1]*f %}
+              {% set x = x*(1-w)+sky[i]*w %}
+              {% if i < 3 and seasonal %}
+                {% set x = x*(1-0.16*w)+season[i]*0.16*w %}
+              {% endif %}
+              {% if i < 3 and special_days and day in occasions and 540 <= m < 1020 %}
+                {% set p = (m-540)%120 %}
+                {% set k = (p if p < 60 else 120-p)/60 %}
+                {% set accent = occasions[day][0][i]*(1-k)+occasions[day][1][i]*k %}
+                {% set mix = 0.55 * ([1,(m-540)/30,(1020-m)/30]|min) %}
+                {% set x = x*(1-mix)+accent*mix %}
+              {% endif %}
+              {% set ns.v = ns.v + [x|round|int] %}
+            {% endfor %}
+            {{ ns.v }}
+      - variables:
+          target: >-
+            {% if feeding %}
+              {{ [255,12,0, [[(remaining*3.33)|round|int,1]|max,10]|min] }}
+            {% elif m < 280 or m >= 1260 %}
+              {{ [0,0,0,0] }}
+            {% else %}
+              {% set s = solar %}
+              {% if morning and sun_angle < 25 %}
+                {% set u = [(sun_angle-6)/19,0]|max %}
+                {% set t = [255,210,145,65] %}
+                {% set s = [(t[0]*(1-u)+s[0]*u)|round|int,(t[1]*(1-u)+s[1]*u)|round|int,
+                            (t[2]*(1-u)+s[2]*u)|round|int,(t[3]*(1-u)+s[3]*u)|round|int] %}
+              {% endif %}
+              {% set points = [[280,255,12,0,3],[285,255,55,0,10],
+                [290,255,105,10,20],[295,255,160,45,35],
+                [300,255,195,100,55],[330,255,210,145,65],
+                [390]+s,[1170]+s,[1200,10,20,110,15],
+                [1230,8,12,85,10],[1245,12,5,65,5],[1260,12,5,65,1]] %}
+              {% set a = points|selectattr('0','le',m)|list|last %}
+              {% set b = points|selectattr('0','gt',m)|list|first %}
+              {% set f = (m-a[0])/(b[0]-a[0]) %}
+              {% set ns = namespace(v=[]) %}
+              {% for i in range(1,5) %}
+                {% set ns.v = ns.v + [(a[i]*(1-f)+b[i]*f)|round|int] %}
+              {% endfor %}
+              {# Morning lamp scaled to 30% at 5 AM, returning to normal between 8 and 9 AM. #}
+              {% set reduction = (1 - 30/55) * ([[ (540-m)/60,0 ]|max,1]|min) %}
+              {{ ns.v[:3] + [(ns.v[3]*(1-reduction))|round|int] }}
+            {% endif %}
+      - choose:
+          - conditions: "{{ target[3] == 0 }}"
+            sequence:
+              - if: "{{ reason in ['refresh','light_check'] or is_state(lamp,'on') }}"
+                then:
+                  - action: light.turn_off
+                    target: {entity_id: light.example_hatch_light}
+        default:
+          - condition: template
+            value_template: >-
+              {% set c = state_attr(lamp,'rgb_color') or [0,0,0] %}
+              {% set b = state_attr(lamp,'brightness')|int(0) %}
+              {{ reason in ['refresh','light_check'] or
+                 (sound == 'Off' and audio_due and (reason in ['timer','refresh'] or dawn_stop or m == 1200))
+                 or not is_state(lamp,'on') or (b-target[3]*2.55)|abs > 2
+                 or (c[0]-target[0])|abs > 3 or (c[1]-target[1])|abs > 3
+                 or (c[2]-target[2])|abs > 3 }}
+          - action: light.turn_on
+            target: {entity_id: light.example_hatch_light}
+            data:
+              rgb_color: "{{ target[:3] }}"
+              brightness_pct: "{{ target[3] }}"
+
+  # Delayed verification runs separately. New button presses cancel old checks.
+  - id: hatch_bedroom_verify_buttons
+    alias: Hatch - Verify button response
+    mode: restart
+    triggers:
+      - trigger: event
+        event_type: hatch_bedroom_refresh
+    actions:
+      - variables:
+          source: "{{ trigger.event.data.source }}"
+          player: media_player.example_hatch_media_player
+      - condition: template
+        value_template: "{{ source in ['feed','resume'] }}"
+      - delay: "00:00:06"
+      - wait_template: "{{ state_attr('automation.hatch_bedroom_controller','current') | int(0) == 0 }}"
+        timeout: "00:00:30"
+        continue_on_timeout: false
+      - condition: state
+        entity_id: timer.hatch_hold
+        state: idle
+      - condition: template
+        value_template: "{{ (source == 'feed') == is_state('timer.hatch_feeding','active') }}"
+      - if: "{{ source == 'feed' and has_value(player) }}"
+        then:
+          - if: >-
+              {{ state_attr(player,'sound_mode') != 'Pouring Rain'
+                 or states(player) in ['off','idle','paused']
+                 or state_attr(player,'current_sound_id') | int(-1) == 19998 }}
+            then:
+              - action: media_player.select_sound_mode
+                continue_on_error: true
+                target: {entity_id: media_player.example_hatch_media_player}
+                data: {sound_mode: "Pouring Rain"}
+          - if: "{{ (state_attr(player,'volume_level')|float(0) - 0.60)|abs > 0.01 }}"
+            then:
+              - action: media_player.volume_set
+                continue_on_error: true
+                target: {entity_id: media_player.example_hatch_media_player}
+                data: {volume_level: 0.60}
+      - event: hatch_bedroom_light_check
+        event_data: {source: verify}
+
+  # Recovery checks use the same sound names and volumes as the controller.
+  - id: hatch_watchdog_recovery_v1
+    alias: Hatch watchdog recovery
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: "/1"
+        seconds: 35
+    variables:
+      issue: "{{ states('sensor.hatch_watchdog_status') }}"
+    conditions:
+      - condition: state
+        entity_id: timer.hatch_watchdog_cooldown
+        state: idle
+      - condition: state
+        entity_id: timer.hatch_hold
+        state: idle
+      - condition: template
+        value_template: >-
+          {{ issue in ['Controller overdue','Controller disabled or missing','Player unavailable','Hatch Wi-Fi offline','Audio mismatch']
+             and (now()-states.sensor.hatch_watchdog_status.last_changed).total_seconds() >= 300 }}
+    actions:
+      - action: timer.start
+        target: {entity_id: timer.hatch_watchdog_cooldown}
+      - action: logbook.log
+        continue_on_error: true
+        data:
+          name: Hatch watchdog
+          message: "Detected {{ issue }} at {{ now() }}."
+      - choose:
+          - conditions: "{{ issue == 'Player unavailable' }}"
+            sequence:
+              - action: homeassistant.reload_config_entry
+                continue_on_error: true
+                data:
+                  entry_id: "{{ config_entry_id('media_player.example_hatch_media_player') }}"
+          - conditions: >-
+              {{ issue in ['Audio mismatch','Controller overdue']
+                 and is_state('automation.hatch_bedroom_controller','on')
+                 and is_state('timer.hatch_hold','idle')
+                 and (is_state('timer.hatch_feeding','active') or now().hour >= 20 or
+                  (now().hour < 7 and is_state('sun.sun','below_horizon'))) }}
+            sequence:
+              - event: hatch_bedroom_refresh
+                event_data: {source: watchdog}
+      - delay: "00:02:00"
+      - condition: template
+        value_template: >-
+          {{ is_state('timer.hatch_hold','idle') and
+             states('sensor.hatch_watchdog_status') not in ['OK','Protected'] }}
+      - action: persistent_notification.create
+        data:
+          title: Hatch needs attention
+          notification_id: hatch_watchdog
+          message: "Started with {{ issue }}. Current status is {{ states('sensor.hatch_watchdog_status') }} at {{ now() }}."
+# Optional phone alert. Replace notify.example_phone and remove the first # on the next four lines.
+#      - action: notify.send_message
+#        target: {entity_id: notify.example_phone}
+#        data:
+#          message: "Hatch needs attention. {{ states('sensor.hatch_watchdog_status') }}. Check Home Assistant."
